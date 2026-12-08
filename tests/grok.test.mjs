@@ -647,6 +647,7 @@ test('the first allowed tool carries the review token, and Stop saves that repor
     handle({ hook_event_name: 'UserPromptSubmit', session_id: id, cwd, prompt: '/review' }, agent, quiet());
     const statePath = join(homedir(), '.claude', 'session-rail', 'state', `${id}.json`);
     const token = JSON.parse(readFileSync(statePath, 'utf8')).codeReview.token;
+    handle({ hook_event_name: 'PostToolUse', session_id: id, cwd, tool_name: 'read_file', tool_use_id: 'early' }, agent, quiet());
     const preReply = handle({ hook_event_name: 'PreToolUse', session_id: id, cwd, tool_name: 'read_file', tool_input: { file_path: 'README.md' } }, agent, quiet());
     assert.match(preReply.hookSpecificOutput.additionalContext, new RegExp(token));
     handle({ hook_event_name: 'PostToolUse', session_id: id, cwd, tool_name: 'read_file', tool_use_id: preReply ? 'x' : 'x' }, agent, quiet());
@@ -679,8 +680,7 @@ test('Approve types the go-ahead once, and a failed type leaves it for the watch
   const info = { branch: 'feature/x', approvedAt: 10, changed: false, firstChunk: 'ships' };
   try {
     assert.equal(tellGrok(id, '/dev/ttys000', info, (tty, text) => {
-      const mid = JSON.parse(readFileSync(file, 'utf8'));
-      assert.equal(mid.told.approvedAt, 10);
+      assert.equal(existsSync(`${file}.lock`), true);
       assert.equal(tty, '/dev/ttys000');
       lines.push(text);
       return true;
@@ -717,7 +717,18 @@ test('Approve types the go-ahead once, and a failed type leaves it for the watch
       brief: () => null, merged: () => false, autoCompact: () => true,
     });
     assert.match(retry.typed, /Carry on/);
+
+    const approved = join(homedir(), '.claude', 'session-rail', 'state', `${id}.approved.json`);
+    writeFileSync(approved, JSON.stringify({ core: 'plan', approvedAt: 10 }));
+    writeFileSync(file, JSON.stringify({ approval: { branch: 'feature/x', approvedAt: 10 }, told: { branch: 'feature/x', approvedAt: 10 } }));
+    assert.equal(tellGrok(id, '/dev/ttys000', {
+      ...info, approvedAt: 12, core: 'plan', approvedPath: approved,
+      commit: () => writeFileSync(approved, JSON.stringify({ core: 'plan', approvedAt: 12 })),
+    }, () => { lines.push('same-plan'); return true; }), true);
+    assert.equal(lines.length, 1);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).told.approvedAt, 12);
   } finally {
     rmSync(file, { force: true });
+    rmSync(join(homedir(), '.claude', 'session-rail', 'state', `${id}.approved.json`), { force: true });
   }
 });

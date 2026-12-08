@@ -40,28 +40,33 @@ const writeJson = (p, v) => {
   renameSync(tmp, p);
 };
 
-// One writer at a time. The click and the poller both send the go-ahead, and the Apple Event is slow,
-// so the second waits until the first has either kept the mark or cleared it. A lock older than 30s is
-// a dead holder. Past 20s the work runs anyway, so a stuck lock cannot swallow the click.
+// One writer at a time. The click and the poller both send the go-ahead, and the Apple Event is slow.
+// A lock this process already holds is re-entered. A lock older than 30s is taken from a dead holder.
+// Returns null when the lock cannot be taken, and never runs `fn` beside another holder. The lock is
+// removed only while it still names this process, so a stolen lock is not deleted out from under its owner.
 export function withFileLock(file, fn) {
   const lock = `${file}.lock`;
-  const deadline = Date.now() + 20_000;
+  const me = String(process.pid);
+  const owner = () => { try { return readFileSync(lock, 'utf8').trim(); } catch { return ''; } };
+  if (owner() === me) return fn();
+  const deadline = Date.now() + 30_000;
   let held = false;
   while (!held) {
     try {
-      writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      writeFileSync(lock, me, { flag: 'wx' });
       held = true;
     } catch (e) {
-      if (e.code !== 'EEXIST') break;
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > 30_000) { try { unlinkSync(lock); } catch { /* gone */ } continue; }
-      } catch { /* the holder released it between the two calls */ }
-      if (Date.now() > deadline) break;
-      try { execFileSync('sleep', ['0.05']); } catch { /* still try the work */ }
+      if (e.code !== 'EEXIST') return null;
+      if (owner() === me) return fn();
+      let stale = false;
+      try { stale = Date.now() - statSync(lock).mtimeMs > 30_000; } catch { continue; }
+      if (stale && owner() !== me) { try { unlinkSync(lock); } catch { /* gone */ } continue; }
+      if (Date.now() > deadline) return null;
+      try { execFileSync('sleep', ['0.05']); } catch { /* keep waiting */ }
     }
   }
   try { return fn(); }
-  finally { if (held) { try { unlinkSync(lock); } catch { /* already gone */ } } }
+  finally { try { if (owner() === me) unlinkSync(lock); } catch { /* already gone */ } }
 }
 const git = (cwd, args) => {
   try { return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim(); } catch { return null; }
@@ -306,20 +311,29 @@ function typeGoAhead(tty, text) {
 }
 
 // Type the go-ahead into this Grok pane and mark the watch record so the poller does not type it too.
-// `typeFn(tty, text)` stands in for pane.mjs in tests. A failed type leaves the mark clear.
-// The mark is written before the type, and the file stays locked until the type returns.
+// `info.commit` writes the approval file inside the lock, before the type. `typeFn(tty, text)` stands in
+// for pane.mjs in tests. A failed type leaves the mark clear. The same plan, already told, is not typed again.
 export function tellGrok(sessionId, tty, info, typeFn = typeGoAhead) {
   if (!/^[A-Za-z0-9._-]{1,200}$/.test(String(sessionId || '')) || !tty || !info?.branch || !Number.isFinite(info.approvedAt)) return false;
   const file = join(RAIL, 'state', `${sessionId}.watch.json`);
-  return withFileLock(file, () => {
+  const send = () => {
     const watch = readJson(file) || {};
     const seen = { branch: info.branch, approvedAt: info.approvedAt };
+    const previous = info.approvedPath ? readJson(info.approvedPath) : null;
+    info.commit?.();
     if (alreadyTold(watch, seen)) return true;
-    writeJson(file, { ...watch, approval: seen, told: seen });
+    if (previous?.core && info.core && previous.core === info.core && watch.told?.branch === info.branch) {
+      writeJson(file, { ...watch, approval: seen, told: seen });
+      return true;
+    }
     const result = deliverGoAhead({ watch, ...info, type: (text) => typeFn(tty, text) });
     writeJson(file, result.watch);
     return result.typed;
-  });
+  };
+  const out = withFileLock(file, send);
+  if (out != null) return out;
+  info.commit?.();
+  return false;
 }
 
 function approve(cwd, tell) {
@@ -330,10 +344,15 @@ function approve(cwd, tell) {
   if (brief.missing.length) return `Can't approve yet: the brief is missing ${brief.missing.join(', ')}.\n${b.path}`;
   if (briefStatus(brief, b.approval) === 'approved') return `The brief for ${b.branch} is already approved.`;
   const changed = briefStatus(brief, b.approval) === 'changed';
-  mkdirSync(dirname(b.approvedPath), { recursive: true });
   const record = approvalRecord(brief, Date.now());
-  writeFileSync(b.approvedPath, record);
-  const typed = tell ? tell({ branch: b.branch, approvedAt: JSON.parse(record).approvedAt, changed, firstChunk: brief.chunks[0]?.name }) : false;
+  const saved = JSON.parse(record);
+  const commit = () => {
+    mkdirSync(dirname(b.approvedPath), { recursive: true });
+    writeFileSync(b.approvedPath, record);
+  };
+  const typed = tell
+    ? tell({ branch: b.branch, approvedAt: saved.approvedAt, changed, firstChunk: brief.chunks[0]?.name, core: saved.core, approvedPath: b.approvedPath, commit })
+    : (commit(), false);
   const next = changed ? 'carry on' : 'start';
   return typed
     ? `Brief approved. Grok can edit code on ${b.branch} and was told to ${next}.`
@@ -378,7 +397,11 @@ export function procedure(cwd, state) {
 
 // The brief procedure, then the armed review's token note. Either one can be absent.
 function turnContext(cwd, state) {
-  const parts = [procedure(cwd, state), reviewNote(state)].filter(Boolean);
+  const note = reviewNote(state);
+  // Only a tool that was actually given the token may retire it. A result from a tool already in
+  // flight has not shown the note, and a denial drops additionalContext, so the run stays armed.
+  if (note && state.codeReview) state.codeReview.delivered = true;
+  const parts = [procedure(cwd, state), note].filter(Boolean);
   return parts.join('\n\n') || null;
 }
 
@@ -593,7 +616,7 @@ export function handle(event, agent, io) {
   }
 
   if (kind === 'post' || kind === 'fail') {
-    if (kind === 'post' && state.codeReview?.token) state.codeReview.prompted = true;
+    if (kind === 'post' && state.codeReview?.delivered) state.codeReview.prompted = true;
     activity = act.callFinished(activity, use, kind === 'post', now);
     if (SPAWN_TOOLS.has(tool)) {
       const grokId = resultId(event.toolResult || event.tool_response);

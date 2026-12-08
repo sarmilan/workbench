@@ -112,8 +112,9 @@ export function step(ctx, io) {
     else {
       const first = !next.approval || next.approval.branch !== seen.branch;
       const text = first ? null : goAhead(next.approval, seen, io.firstChunk(cwd, branch));
-      if (text) { if (say(text)) next.approval = seen; }
-      else next.approval = seen;
+      if (text) {
+        if (say(text)) { next.approval = seen; next.told = seen; }
+      } else next.approval = seen;
     }
   }
 

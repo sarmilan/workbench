@@ -27,8 +27,8 @@ import { deskOutsideNote } from './brief-instructions.mjs';
 import { notePlan, planChoice } from './planview.mjs';
 import { codeFindings, runType } from './cadence.mjs';
 import { mergeWarning } from './reviewstatus.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -806,15 +806,20 @@ const approveBrief = async () => {
   const wasChange = b.status === 'changed';
   const firstChunk = b.chunks?.[0]?.name;
   const record = approvalRecord(b, Date.now());
-  try { await writeFile(b.approvedPath, record); } catch { return toast("Couldn't save the approval"); }
-  // Tell Grok before the slow refresh. Claude's poll still sends its own go-ahead. The watcher
-  // retries only when this type did not land.
+  const saved = JSON.parse(record);
   const session = data.claude;
-  const told = session?.host === 'grok' && session.tty && session.sessionId
-    ? tellGrok(session.sessionId, session.tty, {
-      branch: b.branch, approvedAt: JSON.parse(record).approvedAt, changed: wasChange, firstChunk,
-    })
-    : false;
+  const commit = () => writeFileSync(b.approvedPath, record);
+  // Write the approval inside the same lock as the type, before the slow refresh. Claude's poll
+  // still sends its own go-ahead. The watcher retries only when this type did not land.
+  let told = false;
+  try {
+    if (session?.host === 'grok' && session.tty && session.sessionId) {
+      told = tellGrok(session.sessionId, session.tty, {
+        branch: b.branch, approvedAt: saved.approvedAt, changed: wasChange, firstChunk,
+        core: saved.core, approvedPath: b.approvedPath, commit,
+      });
+    } else commit();
+  } catch { return toast("Couldn't save the approval"); }
   await runners.plan();
   if (agentName() === 'Grok') {
     return toast(told
