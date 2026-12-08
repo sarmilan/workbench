@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { callFinished, callStarted, fresh, heard, noteReply, replied, trackTasks, turnEnded, turnStarted } from '../bin/activity.mjs';
 import { attentionFor } from '../bin/mascot.mjs';
 import { approvalRecord, briefFile, checkoutName, inWorkTree, isGitLock, mainCheckout, mainCheckoutNote, parseBrief } from '../bin/brief.mjs';
-import { armTurn, chatApproval, editReason, handle, panelMessage, procedure, readBrief, schedulePublish, shellEdit, slashCommand, takeProcedure } from '../bin/grok-hook.mjs';
+import { acceptReviewReport, armReview, armTurn, chatApproval, editReason, ensureWatch, handle, layoutNotice, panelMessage, procedure, readBrief, reviewNote, schedulePublish, shellEdit, slashCommand, takeProcedure } from '../bin/grok-hook.mjs';
 import { briefInstructions, deskOutsideNote, outsideRepoNote } from '../bin/brief-instructions.mjs';
 import { C, fg, paneBgOff, paneBgOn, usePalette } from '../bin/term.mjs';
 import { connectorsFrom, contextFrom, eventsFromText, rowFromActive, usageFromBilling } from '../bin/sources.mjs';
@@ -536,5 +536,136 @@ test('on main a shell write in the repo is denied, the brief file can be written
     assert.match(blocked.reason, /only the person approves/);
   } finally {
     rmSync(feature, { recursive: true, force: true });
+  }
+});
+
+// ── Session start, the watcher, and /review's token ──────────────────────────
+const quiet = () => ({ pane() { return 'opened'; }, spawnWatch() { return { pid: process.pid, unref() {} }; }, watchAlive: () => true });
+
+function forgetSession(id) {
+  const root = join(homedir(), '.claude', 'session-rail');
+  for (const name of [`activity/${id}.json`, `state/${id}.json`, `activity/${id}.desk.json`, `activity/${id}.rail.json`]) {
+    rmSync(join(root, name), { force: true });
+  }
+}
+
+test('a blocked Apple Event is named, and a clear end leaves the panes', () => {
+  const prev = process.env.SESSION_RAIL_HEADLESS;
+  delete process.env.SESSION_RAIL_HEADLESS;
+  const id = `layout-${process.pid}-${Date.now()}`;
+  const panes = [];
+  const watches = [];
+  const io = {
+    pane: (action, panel) => { panes.push([action, panel || '']); return action === 'layout' ? 'not-authorized' : 'closed'; },
+    spawnWatch: (bin, args, opts) => { watches.push({ bin, args, opts }); return { pid: 4242, unref() {} }; },
+    watchAlive: (pid) => pid === 4242,
+  };
+  try {
+    const reply = handle({ hook_event_name: 'SessionStart', session_id: id, cwd: '/tmp' }, agent, io);
+    assert.match(reply.systemMessage, /Automation/);
+    assert.deepEqual(panes, [['layout', '']]);
+    assert.equal(watches.length, 1);
+    assert.match(watches[0].args[0], /grok-watch\.mjs$/);
+    assert.deepEqual(watches[0].args.slice(1), [String(agent.pid), id]);
+    assert.equal(watches[0].opts.detached, true);
+    const again = handle({ hook_event_name: 'SessionStart', session_id: id, cwd: '/tmp' }, agent, io);
+    assert.match(again.systemMessage, /Automation/);
+    assert.equal(watches.length, 1);
+    panes.length = 0;
+    handle({ hook_event_name: 'SessionEnd', session_id: id, cwd: '/tmp', reason: 'clear' }, agent, io);
+    assert.deepEqual(panes, []);
+    handle({ hook_event_name: 'SessionEnd', session_id: id, cwd: '/tmp', reason: 'exit' }, agent, io);
+    assert.deepEqual(panes, [['close', 'rail'], ['close', 'desk']]);
+  } finally {
+    forgetSession(id);
+    if (prev === undefined) delete process.env.SESSION_RAIL_HEADLESS;
+    else process.env.SESSION_RAIL_HEADLESS = prev;
+  }
+});
+
+test('a headless start opens nothing', () => {
+  const prev = process.env.SESSION_RAIL_HEADLESS;
+  process.env.SESSION_RAIL_HEADLESS = '1';
+  const panes = [];
+  try {
+    const reply = handle({ hook_event_name: 'SessionStart', session_id: 'headless', cwd: '/tmp' }, agent, { pane: (action) => { panes.push(action); return 'opened'; } });
+    assert.equal(reply, null);
+    assert.deepEqual(panes, []);
+  } finally {
+    if (prev === undefined) delete process.env.SESSION_RAIL_HEADLESS;
+    else process.env.SESSION_RAIL_HEADLESS = prev;
+  }
+});
+
+test('the watcher starts once while its pid is alive', () => {
+  const state = {};
+  const calls = [];
+  const spawnFn = () => { calls.push(1); return { pid: 50, unref() {} }; };
+  assert.equal(ensureWatch(9, 's', state, spawnFn, () => false), true);
+  assert.equal(state.watchPid, 50);
+  assert.equal(ensureWatch(9, 's', state, spawnFn, (pid) => pid === 50), false);
+  assert.equal(calls.length, 1);
+  state.watchPid = 50;
+  assert.equal(ensureWatch(9, 's', state, spawnFn, () => false), true);
+  assert.equal(calls.length, 2);
+  assert.equal(ensureWatch(0, 's', state, spawnFn, () => false), false);
+  assert.equal(layoutNotice('not-iterm'), 'The rail and desk only open when Grok runs in iTerm2.');
+  assert.equal(layoutNotice('opened'), null);
+});
+
+test('a /review is recorded only when its token matches and the findings are settled', () => {
+  const state = {};
+  armReview(state, 'please review', false, 1);
+  assert.equal(state.codeReview, undefined);
+  armReview(state, '/review', false, 1);
+  assert.equal(state.codeReview, null);
+  armReview(state, '/code-review --fix', true, 1);
+  const token = state.codeReview.token;
+  assert.equal(token, 'cr-1');
+  assert.match(reviewNote(state), new RegExp(token));
+  const bare = '```json\n{"findings":[{"summary":"no token"}]}\n```';
+  assert.equal(acceptReviewReport(state, bare), null);
+  const open = `\`\`\`json\n{"run":"${token}","findings":[{"summary":"still open"}]}\n\`\`\``;
+  assert.equal(acceptReviewReport(state, open), null);
+  const settled = `\`\`\`json\n{"run":"${token}","findings":[{"summary":"landed","outcome":"fixed"}]}\n\`\`\``;
+  assert.equal(acceptReviewReport(state, settled).run, token);
+  state.codeReview.prompted = true;
+  assert.equal(reviewNote(state), null);
+});
+
+test('the first allowed tool carries the review token, and Stop saves that report', () => {
+  const prevHeadless = process.env.SESSION_RAIL_HEADLESS;
+  const prevPublish = process.env.SESSION_RAIL_PUBLISH;
+  delete process.env.SESSION_RAIL_HEADLESS;
+  process.env.SESSION_RAIL_PUBLISH = '0';
+  const cwd = initRepo('feature/x');
+  const id = `review-${process.pid}-${Date.now()}`;
+  try {
+    approveRepo(cwd, 'feature/x');
+    handle({ hook_event_name: 'UserPromptSubmit', session_id: id, cwd, prompt: '/review' }, agent, quiet());
+    const statePath = join(homedir(), '.claude', 'session-rail', 'state', `${id}.json`);
+    const token = JSON.parse(readFileSync(statePath, 'utf8')).codeReview.token;
+    const preReply = handle({ hook_event_name: 'PreToolUse', session_id: id, cwd, tool_name: 'read_file', tool_input: { file_path: 'README.md' } }, agent, quiet());
+    assert.match(preReply.hookSpecificOutput.additionalContext, new RegExp(token));
+    handle({ hook_event_name: 'PostToolUse', session_id: id, cwd, tool_name: 'read_file', tool_use_id: preReply ? 'x' : 'x' }, agent, quiet());
+    const second = handle({ hook_event_name: 'PreToolUse', session_id: id, cwd, tool_name: 'read_file', tool_input: { file_path: 'README.md' }, tool_use_id: 'y' }, agent, quiet());
+    assert.equal(second?.hookSpecificOutput?.additionalContext?.includes(token), undefined);
+    const missed = `\`\`\`json\n{"findings":[{"summary":"no token","outcome":"fixed"}]}\n\`\`\``;
+    handle({ hook_event_name: 'Stop', session_id: id, cwd, last_assistant_message: missed }, agent, quiet());
+    const common = execFileSync('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' }).trim();
+    const reviews = join(common, 'session-rail', 'reviews', 'feature%2Fx.json');
+    assert.equal(existsSync(reviews) && readFileSync(reviews, 'utf8').includes('"type":"code"'), false);
+    const hit = `\`\`\`json\n{"run":"${token}","findings":[{"summary":"landed","outcome":"fixed"}]}\n\`\`\``;
+    handle({ hook_event_name: 'Stop', session_id: id, cwd, last_assistant_message: hit }, agent, quiet());
+    const saved = JSON.parse(readFileSync(reviews, 'utf8'));
+    assert.equal(saved.runs[0].type, 'code');
+    assert.equal(saved.runs[0].findings[0].status, 'applied');
+  } finally {
+    forgetSession(id);
+    rmSync(cwd, { recursive: true, force: true });
+    if (prevHeadless === undefined) delete process.env.SESSION_RAIL_HEADLESS;
+    else process.env.SESSION_RAIL_HEADLESS = prevHeadless;
+    if (prevPublish === undefined) delete process.env.SESSION_RAIL_PUBLISH;
+    else process.env.SESSION_RAIL_PUBLISH = prevPublish;
   }
 });

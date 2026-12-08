@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The bit a Grok hook can't do itself: type into the live session. Claude's plugin submits a prompt and
 // compacts through the engine; Grok has neither, so this process polls every 2s and, when Grok is waiting,
-// asks iTerm to type the go-ahead, /compact, or /start. It exits when its Grok process does.
-// Its own state file keeps it from clobbering the hook's state.
+// asks iTerm to type the go-ahead, /compact, or /start. Session start in bin/grok-hook.mjs spawns it.
+// It exits when its Grok process does. Its own state file keeps it from clobbering the hook's state.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';

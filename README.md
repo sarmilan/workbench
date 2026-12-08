@@ -12,7 +12,7 @@ It is built for engineers who start from the product problem. Every branch begin
 
 ## What it is
 
-- **Panes.** The agent on the left, the **desk** (Plan, Diff, Review) in the middle, and the **rail** (Session, Git) on the right. Claude opens both on session start, and runs your own `/start` command if you have one; `/desk` and `/rail` toggle them. The panes are read-only views over files the host and the hooks already write.
+- **Panes.** The agent on the left, the **desk** (Plan, Diff, Review) in the middle, and the **rail** (Session, Git) on the right. Claude and Grok both open them on session start. Claude runs your own `/start` command if you have one; Grok's watcher types it once. `/desk` and `/rail` toggle them. The panes are read-only views over files the host and the hooks already write.
 - **Hooks.** A Claude Code plugin module and a Grok command hook that record live session activity, inject the brief procedure, and enforce three gates.
 - **Gates.** The **brief gate** blocks code edits until the person approves a brief. The **review gate** blocks `gh pr merge` until the branch's reviews are complete and clear. The **Stop gate** sends the agent back when the project's tests fail.
 - **State.** Briefs, approvals and review records live inside the repo's `.git` directory and are never committed. Session activity and settings live under `~/.claude/session-rail/`.
@@ -47,7 +47,7 @@ Zero npm dependencies: plain Node 18+ ESM, with the hooks module running on the 
    ```
 
 2. **Plan review.** The agent runs the approach review on the brief, the cheapest point to change course, and applies its findings.
-3. **Approve.** The person approves in the desk's Plan tab (**Approve** or `A`), with `/approve-brief`, or with a message that is exactly `approved`. Within about two seconds the plugin sends Claude the go-ahead; nobody types "go".
+3. **Approve.** The person approves in the desk's Plan tab (**Approve** or `A`), with `/approve-brief`, or with a message that is exactly `approved`. Within about two seconds Claude is sent the go-ahead, and Grok has it typed into the session. Nobody types "go".
 4. **Build in chunks.** For each chunk the agent verifies it against the brief and runs the tests, then adds `Done:` and `Files:` lines and runs the approach review (at most two rounds). It then runs what the chunk built once for real, commits the chunk on its own and pushes. After the first chunk it opens a pull request whose Progress checklist tracks the chunks. If the problem, solution or outline changes after approval, the Plan tab shows "changed since" and offers **Approve again**.
 5. **Pre-merge review.** When the person says to merge, the agent runs `/code-review --fix` over the whole branch and commits the fixes. It then runs the final approach review, which audits what the fixer did.
 6. **Merge.** The review gate allows `gh pr merge` once the record is clear. After the session leaves the merged branch, it compacts itself so the next issue starts with a lean context.
@@ -76,7 +76,7 @@ The rail and desk poll their sources (the activity file every second) and render
 | Rail (`bin/rail.mjs`) | Session tree (banner, agents and their handoffs, prompts), sessions on this machine, environment, context, cost, prompt cache, connectors; Git tab with the open-branch tree, checks and merge order. |
 | Desk (`bin/desk.mjs`) | Plan (the brief, with Approve), Diff (changes since the merge-base, grouped by chunk), Review (approach, code and wide review records), Devbox (dispatched devbox tasks). |
 | Claude plugin (`hooks/register.ts`) | Activity recording, brief instructions in the system prompt, the brief and review gates, the `review_approach` tool, `/code-review` capture, approval go-ahead, automatic compaction. |
-| Grok hook (`bin/grok-hook.mjs`) | The same activity file and gates for Grok; attaches the brief procedure on the first tool call of each turn. |
+| Grok hook (`bin/grok-hook.mjs`) | The same activity file and gates for Grok. Session start opens the panes and starts the watcher (`bin/grok-watch.mjs`), which types `/start`, the approval go-ahead, and `/compact` after a merged branch. The brief procedure is attached on the first tool call of each turn. `/review` is recorded when its final message carries the run's token. |
 | Stop hook (`bin/stop-hook.mjs`) | The Stop test gate for both hosts. |
 | Approach reviewer (`bin/reviewer.mjs`) | Headless `claude -p` with a JSON schema, read-only tools, no MCP servers and no saved session. |
 | Pane controller (`bin/pane.mjs`) | Opens, sizes, focuses and closes the panes. Never launches iTerm2, and acts only on the nearest `claude` or `grok` process. |
@@ -172,7 +172,7 @@ grok plugin marketplace add <this folder>
 grok plugin install <this folder> --trust
 ```
 
-Start a new `grok`. Grok does not open the panes on start; `/desk` and `/rail` toggle them. The brief procedure is attached on the first tool call of each turn, and a message that is exactly `approved` (or `approved!`) approves the brief. The install copies the folder; refresh with `grok plugin uninstall session-rail --confirm` and install again.
+Start a new `grok`. It opens the rail and the desk, types `/start` once when you have one, and after you approve the brief it types the go-ahead. `/desk` and `/rail` still toggle the panes. The brief procedure is attached on the first tool call of each turn, and a message that is exactly `approved` (or `approved!`) approves the brief. The install copies the folder; refresh with `grok plugin uninstall session-rail --confirm` and install again.
 
 For local development, see [CLAUDE.md](CLAUDE.md#local-dev-install).
 
@@ -183,7 +183,7 @@ For local development, see [CLAUDE.md](CLAUDE.md#local-dev-install).
 | Key | Default | Effect |
 |---|---|---|
 | `fontSize` | unset | One font size for the agent, desk and rail panes, applied via generated iTerm profiles. |
-| `autoCompact` | `true` | Compact after leaving a branch whose brief has a Done chunk and whose work is merged. |
+| `autoCompact` | `true` | Compact after leaving a branch whose brief has a Done chunk and whose work is merged. Claude compacts in the session. Grok's watcher types `/compact`. |
 | `warmCompact` | `true` | Compact a waiting session before its prompt cache expires (Claude only). |
 | `wideReview` | `false` | Offer the wide review on large diffs. |
 | `wideModel` | unset | Model for the wide review's calls. |

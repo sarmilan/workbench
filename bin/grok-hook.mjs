@@ -5,9 +5,10 @@
 //
 // It keeps the Now feed, attaches the brief instructions on the first tool call of each turn, refuses
 // code edits and a shell command that writes a file until the brief is approved, refuses `gh pr merge`
-// until the reviews are in, and records a /review report. A message that is exactly `approved` or
-// `approved!`, and `/approve-brief`, approve the brief. `/rail` and `/desk` toggle those panes. It does
-// not open them on session start, and it does not type into the session. Claude opens both panes itself.
+// until the reviews are in, and records a /review report when its final message carries that run's token.
+// A message that is exactly `approved` or `approved!`, and `/approve-brief`, approve the brief. Session
+// start opens the rail and the desk and starts bin/grok-watch.mjs, which types /start, the go-ahead, and
+// /compact. The hook itself does not type into the session. `/rail` and `/desk` toggle those panes.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -218,6 +219,59 @@ function runPane(action, panel, sessionId) {
   } catch { return 'error'; }
 }
 
+// Session start fills the screen. A quiet success matches Claude. A blocked Apple Event is the one reply.
+export function layoutNotice(state) {
+  if (state === 'not-authorized') return 'macOS is blocking control of iTerm2. Allow it under System Settings → Privacy & Security → Automation, then try again.';
+  if (state === 'not-iterm') return 'The rail and desk only open when Grok runs in iTerm2.';
+  return null;
+}
+
+// Reasons that keep the activity file. The panes stay with it: a clear, a compact, a resume.
+const KEEP_END = new Set(['clear', 'new', 'resume', 'load', 'compact']);
+
+export function watcherAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// One watcher per session. A second start, while that pid is alive, does not spawn another.
+export function ensureWatch(grokPid, sessionId, state, spawnFn = spawn, alive = watcherAlive) {
+  if (!Number.isInteger(grokPid) || grokPid <= 0 || !sessionId) return false;
+  if (alive(state.watchPid)) return false;
+  try {
+    const child = spawnFn(process.execPath, [join(ROOT, 'bin', 'grok-watch.mjs'), String(grokPid), sessionId], {
+      detached: true, stdio: 'ignore',
+    });
+    child?.unref?.();
+    if (Number.isInteger(child?.pid) && child.pid > 0) state.watchPid = child.pid;
+    return true;
+  } catch { return false; }
+}
+
+// `/review` on an approved brief gets a token. An unapproved branch clears one left armed earlier.
+export function armReview(state, prompt, approved, now) {
+  if (!/^\/(review|code-review)\b/.test(String(prompt ?? '').trim())) return;
+  if (!approved) { state.codeReview = null; return; }
+  state.codeReview = { token: `cr-${now.toString(36)}`, prompted: false };
+}
+
+// The note for the model, until one tool call of this run is allowed. A denial drops the note, so it stays armed.
+export function reviewNote(state) {
+  const run = state?.codeReview;
+  if (!run?.token || run.prompted) return null;
+  return `session-rail: this branch's merge waits for this review. End your final message with a \`\`\`json block holding {"run": "${run.token}", "findings": [...]}: the findings after --fix, each given an "outcome": "fixed", "skipped" or "no_change_needed" (an empty list when there were none).`;
+}
+
+// The report to save, or null. The token has to match, and the findings have to be settled.
+export function acceptReviewReport(state, text) {
+  const token = state?.codeReview?.token;
+  if (!token) return null;
+  const report = reportFromText(text);
+  if (!report || report.run !== token) return null;
+  if (report.findings.length && !report.findings.some((f) => typeof f.outcome === 'string')) return null;
+  return report;
+}
+
 function approve(cwd) {
   const b = readBrief(cwd);
   if (!b) return 'This branch has no session brief (main, master and a detached HEAD go without one).';
@@ -264,6 +318,12 @@ export function procedure(cwd, state) {
   const b = readBrief(cwd);
   if (b) return takeProcedure(state, writeProcedure(b));
   return takeProcedure(state, checkoutNote(cwd) || (!gitHead(cwd) ? outsideRepoNote(cwd) : null));
+}
+
+// The brief procedure, then the armed review's token note. Either one can be absent.
+function turnContext(cwd, state) {
+  const parts = [procedure(cwd, state), reviewNote(state)].filter(Boolean);
+  return parts.join('\n\n') || null;
 }
 
 function recordCodeReview(cwd, report) {
@@ -317,16 +377,25 @@ export function handle(event, agent, io) {
     const model = modelOf(cwd, id) || activity.claude?.model;
     activity = act.turnEnded(activity, now);
     if (model) activity.claude.model = model;
+    const pane = io?.pane || ((action, panel) => runPane(action, panel, id));
+    const layout = pane('layout', '');
+    ensureWatch(agent.pid, id, state, io?.spawnWatch, io?.watchAlive);
     save();
-    return null;
+    const message = layoutNotice(layout);
+    return message ? { systemMessage: message } : null;
   }
 
   if (kind === 'end') {
     const reason = String(event.reason || event.endReason || '').toLowerCase();
-    const ending = !['clear', 'new', 'resume', 'load', 'compact'].includes(reason);
+    const ending = !KEEP_END.has(reason);
     save();
     // After the save, so the write does not put the file back. A clear or a compact keeps the session.
-    if (ending) forgetActivity(id);
+    if (ending) {
+      const pane = io?.pane || ((action, panel) => runPane(action, panel, id));
+      pane('close', 'rail');
+      pane('close', 'desk');
+      forgetActivity(id);
+    }
     return null;
   }
 
@@ -349,7 +418,7 @@ export function handle(event, agent, io) {
       save();
       return { decision: 'block', reason: panelMessage(state, cmd) };
     }
-    if (/^\/(review|code-review)\b/.test(promptOf(event).trim())) state.codeReview = { at: now };
+    armReview(state, saidPrompt, /^\/(review|code-review)\b/.test(saidPrompt.trim()) && Boolean(readBrief(cwd)?.approval?.approvedAt), now);
     const said = humanAsk(promptOf(event));
     if (said) activity = act.heard(activity, said, now);
     activity = act.turnStarted(activity, activity.claude?.model || modelOf(cwd, id), now);
@@ -365,11 +434,8 @@ export function handle(event, agent, io) {
 
   if (kind === 'stop' || kind === 'agent-stop') {
     const last = event.lastAssistantMessage || event.last_assistant_message || '';
-    if (state.codeReview && last) {
-      const report = reportFromText(last);
-      const settled = report && (report.findings.length === 0 || report.findings.some((f) => typeof f.outcome === 'string'));
-      if (settled) { recordCodeReview(cwd, report); state.codeReview = null; }
-    }
+    const report = acceptReviewReport(state, last);
+    if (report) { recordCodeReview(cwd, report); state.codeReview = null; }
     if (kind === 'agent-stop') {
       const aid = String(event.agent_id || event.agentId || event.subagent_id || event.subagentId || '');
       if (aid && activity.agents?.[aid]) activity = act.noteReply(activity, aid, last, now);
@@ -457,7 +523,7 @@ export function handle(event, agent, io) {
       });
       activity = act.callStarted(activity, { id: use, tool: 'Agent', arg: description, since: now });
       state.pending = { ...(state.pending || {}), [use]: { name, background } };
-      const context = procedure(cwd, state);
+      const context = turnContext(cwd, state);
       save();
       if (description !== what || context) {
         return { hookSpecificOutput: { hookEventName: 'PreToolUse', ...(description !== what ? { updatedInput: { ...input, description } } : {}), ...(context ? { additionalContext: context } : {}) } };
@@ -465,12 +531,13 @@ export function handle(event, agent, io) {
       return null;
     }
     activity = act.callStarted(activity, { id: use, tool, arg: summarise(tool, input, cwd), since: now });
-    const context = procedure(cwd, state);
+    const context = turnContext(cwd, state);
     save();
     return context ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } } : null;
   }
 
   if (kind === 'post' || kind === 'fail') {
+    if (kind === 'post' && state.codeReview?.token) state.codeReview.prompted = true;
     activity = act.callFinished(activity, use, kind === 'post', now);
     if (SPAWN_TOOLS.has(tool)) {
       const grokId = resultId(event.toolResult || event.tool_response);

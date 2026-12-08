@@ -804,7 +804,8 @@ const approveBrief = async () => {
   if (b.status === 'approved') return toast('Already approved');
   try { await writeFile(b.approvedPath, approvalRecord(b, Date.now())); } catch { return toast("Couldn't save the approval"); }
   await runners.plan();
-  // The hooks notice the approval and tell Claude (hooks/goahead.ts).
+  // The file is the whole of this click. Claude's poll (hooks/goahead.ts) and Grok's watcher
+  // (bin/grok-watch.mjs) notice it and send the go-ahead. The desk does not type into the session.
   toast(b.status === 'changed' ? `Change approved: ${agentName()} will carry on` : `Brief approved: ${agentName()} is starting on chunk 1`);
 };
 

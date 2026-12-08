@@ -19,7 +19,7 @@ From this folder.
 
 Claude reads it in place: `claude plugin marketplace add <this folder>` then `claude plugin install session-rail@workbench`.
 
-Grok copies it: `grok plugin marketplace add <this folder>` then `grok plugin install <this folder> --trust`. Start a new `grok`. It does not open the panes. Refresh with `grok plugin uninstall session-rail --confirm` and the install again.
+Grok copies it: `grok plugin marketplace add <this folder>` then `grok plugin install <this folder> --trust`. Start a new `grok`. It opens the panes, the same way Claude does. Refresh with `grok plugin uninstall session-rail --confirm` and the install again.
 
 ## Tests
 
