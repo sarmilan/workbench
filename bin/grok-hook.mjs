@@ -5,17 +5,20 @@
 //
 // It keeps the Now feed, attaches the brief instructions on the first tool call of each turn, refuses
 // code edits and a shell command that writes a file until the brief is approved, refuses `gh pr merge`
-// until the reviews are in, and records a /review report. A message that is exactly `approved` or
-// `approved!`, and `/approve-brief`, approve the brief. `/rail` and `/desk` toggle those panes. It does
-// not open them on session start, and it does not type into the session. Claude opens both panes itself.
+// until the reviews are in, and records a /review report when its final message carries that run's token.
+// A message that is exactly `approved` or `approved!`, and `/approve-brief`, approve the brief and type
+// the go-ahead into the pane. Session start opens the rail and the desk and starts bin/grok-watch.mjs,
+// which types /start and /compact, and types the go-ahead only when that send did not land.
+// `/rail` and `/desk` toggle those panes.
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as act from './activity.mjs';
 import { humanAsk, keep } from './sessionstory.mjs';
 import { briefInstructions, outsideRepoNote } from './brief-instructions.mjs';
+import { alreadyTold, deliverGoAhead } from './goahead.mjs';
 import { approvalRecord, briefFile, briefStatus, briefWriteOnMain, checkoutName, inWorkTree, isGitLock, mainCheckout, mainCheckoutNote, NO_BRIEF_BRANCHES, parseBrief, trackerWrite } from './brief.mjs';
 import { codeRun, gateReason as reviewWait, keptRuns, mergesPr, reportFromText, reviewsFile } from './cadence.mjs';
 import { resolveWritePath, shellWrites } from './shellwrite.mjs';
@@ -36,6 +39,35 @@ const writeJson = (p, v) => {
   writeFileSync(tmp, JSON.stringify(v));
   renameSync(tmp, p);
 };
+
+// One writer at a time. The click and the poller both send the go-ahead, and the Apple Event is slow.
+// A lock this process already holds is re-entered. A lock older than 30s is taken from a dead holder.
+// Returns null when the lock cannot be taken, and never runs `fn` beside another holder. The lock is
+// removed only while it still names this process, so a stolen lock is not deleted out from under its owner.
+export function withFileLock(file, fn) {
+  const lock = `${file}.lock`;
+  const me = String(process.pid);
+  const owner = () => { try { return readFileSync(lock, 'utf8').trim(); } catch { return ''; } };
+  if (owner() === me) return fn();
+  const deadline = Date.now() + 30_000;
+  let held = false;
+  while (!held) {
+    try {
+      writeFileSync(lock, me, { flag: 'wx' });
+      held = true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') return null;
+      if (owner() === me) return fn();
+      let stale = false;
+      try { stale = Date.now() - statSync(lock).mtimeMs > 30_000; } catch { continue; }
+      if (stale && owner() !== me) { try { unlinkSync(lock); } catch { /* gone */ } continue; }
+      if (Date.now() > deadline) return null;
+      try { execFileSync('sleep', ['0.05']); } catch { /* keep waiting */ }
+    }
+  }
+  try { return fn(); }
+  finally { try { if (owner() === me) unlinkSync(lock); } catch { /* already gone */ } }
+}
 const git = (cwd, args) => {
   try { return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim(); } catch { return null; }
 };
@@ -218,16 +250,113 @@ function runPane(action, panel, sessionId) {
   } catch { return 'error'; }
 }
 
-function approve(cwd) {
+// Session start fills the screen. A quiet success matches Claude. A blocked Apple Event is the one reply.
+export function layoutNotice(state) {
+  if (state === 'not-authorized') return 'macOS is blocking control of iTerm2. Allow it under System Settings → Privacy & Security → Automation, then try again.';
+  if (state === 'not-iterm') return 'The rail and desk only open when Grok runs in iTerm2.';
+  return null;
+}
+
+// Reasons that keep the activity file. The panes stay with it: a clear, a compact, a resume.
+const KEEP_END = new Set(['clear', 'new', 'resume', 'load', 'compact']);
+
+export function watcherAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// One watcher per session. A second start, while that pid is alive, does not spawn another.
+export function ensureWatch(grokPid, sessionId, state, spawnFn = spawn, alive = watcherAlive) {
+  if (!Number.isInteger(grokPid) || grokPid <= 0 || !sessionId) return false;
+  if (alive(state.watchPid)) return false;
+  try {
+    const child = spawnFn(process.execPath, [join(ROOT, 'bin', 'grok-watch.mjs'), String(grokPid), sessionId], {
+      detached: true, stdio: 'ignore',
+    });
+    child?.unref?.();
+    if (Number.isInteger(child?.pid) && child.pid > 0) state.watchPid = child.pid;
+    return true;
+  } catch { return false; }
+}
+
+// `/review` on an approved brief gets a token. An unapproved branch clears one left armed earlier.
+export function armReview(state, prompt, approved, now) {
+  if (!/^\/(review|code-review)\b/.test(String(prompt ?? '').trim())) return;
+  if (!approved) { state.codeReview = null; return; }
+  state.codeReview = { token: `cr-${now.toString(36)}`, prompted: false };
+}
+
+// The note for the model, until one tool call of this run is allowed. A denial drops the note, so it stays armed.
+export function reviewNote(state) {
+  const run = state?.codeReview;
+  if (!run?.token || run.prompted) return null;
+  return `session-rail: this branch's merge waits for this review. End your final message with a \`\`\`json block holding {"run": "${run.token}", "findings": [...]}: the findings after --fix, each given an "outcome": "fixed", "skipped" or "no_change_needed" (an empty list when there were none).`;
+}
+
+// The report to save, or null. The token has to match, and the findings have to be settled.
+export function acceptReviewReport(state, text) {
+  const token = state?.codeReview?.token;
+  if (!token) return null;
+  const report = reportFromText(text);
+  if (!report || report.run !== token) return null;
+  if (report.findings.length && !report.findings.some((f) => typeof f.outcome === 'string')) return null;
+  return report;
+}
+
+function typeGoAhead(tty, text) {
+  try {
+    const out = execFileSync(process.execPath, [join(ROOT, 'bin', 'pane.mjs'), 'type', tty, text], { encoding: 'utf8', timeout: 10_000 });
+    return JSON.parse(out).state === 'typed';
+  } catch { return false; }
+}
+
+// Type the go-ahead into this Grok pane and mark the watch record so the poller does not type it too.
+// `info.commit` writes the approval file inside the lock, before the type. `typeFn(tty, text)` stands in
+// for pane.mjs in tests. A failed type leaves the mark clear. The same plan, already told, is not typed again.
+export function tellGrok(sessionId, tty, info, typeFn = typeGoAhead) {
+  if (!/^[A-Za-z0-9._-]{1,200}$/.test(String(sessionId || '')) || !tty || !info?.branch || !Number.isFinite(info.approvedAt)) return false;
+  const file = join(RAIL, 'state', `${sessionId}.watch.json`);
+  const send = () => {
+    const watch = readJson(file) || {};
+    const seen = { branch: info.branch, approvedAt: info.approvedAt };
+    const previous = info.approvedPath ? readJson(info.approvedPath) : null;
+    info.commit?.();
+    if (alreadyTold(watch, seen)) return true;
+    if (previous?.core && info.core && previous.core === info.core && watch.told?.branch === info.branch) {
+      writeJson(file, { ...watch, approval: seen, told: seen });
+      return true;
+    }
+    const result = deliverGoAhead({ watch, ...info, type: (text) => typeFn(tty, text) });
+    writeJson(file, result.watch);
+    return result.typed;
+  };
+  const out = withFileLock(file, send);
+  if (out != null) return out;
+  info.commit?.();
+  return false;
+}
+
+function approve(cwd, tell) {
   const b = readBrief(cwd);
   if (!b) return 'This branch has no session brief (main, master and a detached HEAD go without one).';
   if (b.text === null) return `No brief for ${b.branch} yet. Grok writes it at ${b.path} before editing code.`;
   const brief = parseBrief(b.text);
   if (brief.missing.length) return `Can't approve yet: the brief is missing ${brief.missing.join(', ')}.\n${b.path}`;
   if (briefStatus(brief, b.approval) === 'approved') return `The brief for ${b.branch} is already approved.`;
-  mkdirSync(dirname(b.approvedPath), { recursive: true });
-  writeFileSync(b.approvedPath, approvalRecord(brief, Date.now()));
-  return `Brief approved. Grok can edit code on ${b.branch} and will be told to go ahead in a moment.`;
+  const changed = briefStatus(brief, b.approval) === 'changed';
+  const record = approvalRecord(brief, Date.now());
+  const saved = JSON.parse(record);
+  const commit = () => {
+    mkdirSync(dirname(b.approvedPath), { recursive: true });
+    writeFileSync(b.approvedPath, record);
+  };
+  const typed = tell
+    ? tell({ branch: b.branch, approvedAt: saved.approvedAt, changed, firstChunk: brief.chunks[0]?.name, core: saved.core, approvedPath: b.approvedPath, commit })
+    : (commit(), false);
+  const next = changed ? 'carry on' : 'start';
+  return typed
+    ? `Brief approved. Grok can edit code on ${b.branch} and was told to ${next}.`
+    : `Brief approved. Grok can edit code on ${b.branch} and will be told to go ahead when the session is idle.`;
 }
 
 function writeProcedure(b) {
@@ -264,6 +393,16 @@ export function procedure(cwd, state) {
   const b = readBrief(cwd);
   if (b) return takeProcedure(state, writeProcedure(b));
   return takeProcedure(state, checkoutNote(cwd) || (!gitHead(cwd) ? outsideRepoNote(cwd) : null));
+}
+
+// The brief procedure, then the armed review's token note. Either one can be absent.
+function turnContext(cwd, state) {
+  const note = reviewNote(state);
+  // Only a tool that was actually given the token may retire it. A result from a tool already in
+  // flight has not shown the note, and a denial drops additionalContext, so the run stays armed.
+  if (note && state.codeReview) state.codeReview.delivered = true;
+  const parts = [procedure(cwd, state), note].filter(Boolean);
+  return parts.join('\n\n') || null;
 }
 
 function recordCodeReview(cwd, report) {
@@ -317,16 +456,25 @@ export function handle(event, agent, io) {
     const model = modelOf(cwd, id) || activity.claude?.model;
     activity = act.turnEnded(activity, now);
     if (model) activity.claude.model = model;
+    const pane = io?.pane || ((action, panel) => runPane(action, panel, id));
+    const layout = pane('layout', '');
+    ensureWatch(agent.pid, id, state, io?.spawnWatch, io?.watchAlive);
     save();
-    return null;
+    const message = layoutNotice(layout);
+    return message ? { systemMessage: message } : null;
   }
 
   if (kind === 'end') {
     const reason = String(event.reason || event.endReason || '').toLowerCase();
-    const ending = !['clear', 'new', 'resume', 'load', 'compact'].includes(reason);
+    const ending = !KEEP_END.has(reason);
     save();
     // After the save, so the write does not put the file back. A clear or a compact keeps the session.
-    if (ending) forgetActivity(id);
+    if (ending) {
+      const pane = io?.pane || ((action, panel) => runPane(action, panel, id));
+      pane('close', 'rail');
+      pane('close', 'desk');
+      forgetActivity(id);
+    }
     return null;
   }
 
@@ -342,14 +490,14 @@ export function handle(event, agent, io) {
     const cmd = slashCommand(saidPrompt);
     if (cmd === 'approve-brief' || chatApproval(saidPrompt)) {
       save();
-      return { decision: 'block', reason: approve(cwd) };
+      return { decision: 'block', reason: approve(cwd, (info) => tellGrok(id, agent.tty, info, io?.typeGoAhead)) };
     }
     if (cmd === 'rail' || cmd === 'desk') {
       const state = io?.toggle ? io.toggle(cmd, id) : runPane('toggle', cmd, id);
       save();
       return { decision: 'block', reason: panelMessage(state, cmd) };
     }
-    if (/^\/(review|code-review)\b/.test(promptOf(event).trim())) state.codeReview = { at: now };
+    armReview(state, saidPrompt, /^\/(review|code-review)\b/.test(saidPrompt.trim()) && Boolean(readBrief(cwd)?.approval?.approvedAt), now);
     const said = humanAsk(promptOf(event));
     if (said) activity = act.heard(activity, said, now);
     activity = act.turnStarted(activity, activity.claude?.model || modelOf(cwd, id), now);
@@ -365,11 +513,8 @@ export function handle(event, agent, io) {
 
   if (kind === 'stop' || kind === 'agent-stop') {
     const last = event.lastAssistantMessage || event.last_assistant_message || '';
-    if (state.codeReview && last) {
-      const report = reportFromText(last);
-      const settled = report && (report.findings.length === 0 || report.findings.some((f) => typeof f.outcome === 'string'));
-      if (settled) { recordCodeReview(cwd, report); state.codeReview = null; }
-    }
+    const report = acceptReviewReport(state, last);
+    if (report) { recordCodeReview(cwd, report); state.codeReview = null; }
     if (kind === 'agent-stop') {
       const aid = String(event.agent_id || event.agentId || event.subagent_id || event.subagentId || '');
       if (aid && activity.agents?.[aid]) activity = act.noteReply(activity, aid, last, now);
@@ -457,7 +602,7 @@ export function handle(event, agent, io) {
       });
       activity = act.callStarted(activity, { id: use, tool: 'Agent', arg: description, since: now });
       state.pending = { ...(state.pending || {}), [use]: { name, background } };
-      const context = procedure(cwd, state);
+      const context = turnContext(cwd, state);
       save();
       if (description !== what || context) {
         return { hookSpecificOutput: { hookEventName: 'PreToolUse', ...(description !== what ? { updatedInput: { ...input, description } } : {}), ...(context ? { additionalContext: context } : {}) } };
@@ -465,12 +610,13 @@ export function handle(event, agent, io) {
       return null;
     }
     activity = act.callStarted(activity, { id: use, tool, arg: summarise(tool, input, cwd), since: now });
-    const context = procedure(cwd, state);
+    const context = turnContext(cwd, state);
     save();
     return context ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } } : null;
   }
 
   if (kind === 'post' || kind === 'fail') {
+    if (kind === 'post' && state.codeReview?.delivered) state.codeReview.prompted = true;
     activity = act.callFinished(activity, use, kind === 'post', now);
     if (SPAWN_TOOLS.has(tool)) {
       const grokId = resultId(event.toolResult || event.tool_response);

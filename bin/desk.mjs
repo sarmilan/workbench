@@ -22,12 +22,13 @@ import { offerWide } from './wide.mjs';
 import { ESC, fg, dim, bold, C, bg, bgOpen, charWidth, width, trunc, wrap, clean, tabBar, usePalette, paneBgOn, paneBgOff } from './term.mjs';
 import { applySaved } from './fontsize.mjs';
 import { approvalRecord, mainCheckoutNote, NO_BRIEF_BRANCHES } from './brief.mjs';
+import { tellGrok } from './grok-hook.mjs';
 import { deskOutsideNote } from './brief-instructions.mjs';
 import { notePlan, planChoice } from './planview.mjs';
 import { codeFindings, runType } from './cadence.mjs';
 import { mergeWarning } from './reviewstatus.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -802,10 +803,30 @@ const approveBrief = async () => {
   if (!b?.text) return toast('No brief to approve');
   if (b.status === 'draft') return toast(`Can't approve yet: missing ${b.missing.join(', ')}`);
   if (b.status === 'approved') return toast('Already approved');
-  try { await writeFile(b.approvedPath, approvalRecord(b, Date.now())); } catch { return toast("Couldn't save the approval"); }
+  const wasChange = b.status === 'changed';
+  const firstChunk = b.chunks?.[0]?.name;
+  const record = approvalRecord(b, Date.now());
+  const saved = JSON.parse(record);
+  const session = data.claude;
+  const commit = () => writeFileSync(b.approvedPath, record);
+  // Write the approval inside the same lock as the type, before the slow refresh. Claude's poll
+  // still sends its own go-ahead. The watcher retries only when this type did not land.
+  let told = false;
+  try {
+    if (session?.host === 'grok' && session.tty && session.sessionId) {
+      told = tellGrok(session.sessionId, session.tty, {
+        branch: b.branch, approvedAt: saved.approvedAt, changed: wasChange, firstChunk,
+        core: saved.core, approvedPath: b.approvedPath, commit,
+      });
+    } else commit();
+  } catch { return toast("Couldn't save the approval"); }
   await runners.plan();
-  // The hooks notice the approval and tell Claude (hooks/goahead.ts).
-  toast(b.status === 'changed' ? `Change approved: ${agentName()} will carry on` : `Brief approved: ${agentName()} is starting on chunk 1`);
+  if (agentName() === 'Grok') {
+    return toast(told
+      ? (wasChange ? 'Change approved. Grok was told to carry on' : 'Brief approved. Grok was told to start on chunk 1')
+      : (wasChange ? "Change approved. Grok will be told when it's idle" : "Brief approved. Grok will be told when it's idle"));
+  }
+  toast(wasChange ? `Change approved: ${agentName()} will carry on` : `Brief approved: ${agentName()} is starting on chunk 1`);
 };
 
 const handleKey = async (k) => {
