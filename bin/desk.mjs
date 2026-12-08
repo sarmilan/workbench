@@ -22,6 +22,7 @@ import { offerWide } from './wide.mjs';
 import { ESC, fg, dim, bold, C, bg, bgOpen, charWidth, width, trunc, wrap, clean, tabBar, usePalette, paneBgOn, paneBgOff } from './term.mjs';
 import { applySaved } from './fontsize.mjs';
 import { approvalRecord, mainCheckoutNote, NO_BRIEF_BRANCHES } from './brief.mjs';
+import { tellGrok } from './grok-hook.mjs';
 import { deskOutsideNote } from './brief-instructions.mjs';
 import { notePlan, planChoice } from './planview.mjs';
 import { codeFindings, runType } from './cadence.mjs';
@@ -802,11 +803,25 @@ const approveBrief = async () => {
   if (!b?.text) return toast('No brief to approve');
   if (b.status === 'draft') return toast(`Can't approve yet: missing ${b.missing.join(', ')}`);
   if (b.status === 'approved') return toast('Already approved');
-  try { await writeFile(b.approvedPath, approvalRecord(b, Date.now())); } catch { return toast("Couldn't save the approval"); }
+  const wasChange = b.status === 'changed';
+  const firstChunk = b.chunks?.[0]?.name;
+  const record = approvalRecord(b, Date.now());
+  try { await writeFile(b.approvedPath, record); } catch { return toast("Couldn't save the approval"); }
+  // Tell Grok before the slow refresh. Claude's poll still sends its own go-ahead. The watcher
+  // retries only when this type did not land.
+  const session = data.claude;
+  const told = session?.host === 'grok' && session.tty && session.sessionId
+    ? tellGrok(session.sessionId, session.tty, {
+      branch: b.branch, approvedAt: JSON.parse(record).approvedAt, changed: wasChange, firstChunk,
+    })
+    : false;
   await runners.plan();
-  // The file is the whole of this click. Claude's poll (hooks/goahead.ts) and Grok's watcher
-  // (bin/grok-watch.mjs) notice it and send the go-ahead. The desk does not type into the session.
-  toast(b.status === 'changed' ? `Change approved: ${agentName()} will carry on` : `Brief approved: ${agentName()} is starting on chunk 1`);
+  if (agentName() === 'Grok') {
+    return toast(told
+      ? (wasChange ? 'Change approved. Grok was told to carry on' : 'Brief approved. Grok was told to start on chunk 1')
+      : (wasChange ? "Change approved. Grok will be told when it's idle" : "Brief approved. Grok will be told when it's idle"));
+  }
+  toast(wasChange ? `Change approved: ${agentName()} will carry on` : `Brief approved: ${agentName()} is starting on chunk 1`);
 };
 
 const handleKey = async (k) => {

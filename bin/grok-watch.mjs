@@ -10,8 +10,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compacted as markCompacted } from './activity.mjs';
 import { briefFile, NO_BRIEF_BRANCHES, parseBrief } from './brief.mjs';
-import { gitHead } from './grok-hook.mjs';
+import { alreadyTold, goAhead } from './goahead.mjs';
+import { gitHead, withFileLock } from './grok-hook.mjs';
 import { railHome } from './host.mjs';
+
+export { goAhead };
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const RAIL = railHome();
@@ -26,15 +29,6 @@ const writeJson = (p, v) => {
   renameSync(tmp, p);
 };
 const alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-
-// Same rule as hooks/goahead.ts. `prev` is the last approval this watcher saw (null on the first poll).
-export function goAhead(prev, now, firstChunk) {
-  if (!prev || prev.branch !== now.branch || now.approvedAt == null) return null;
-  if (prev.approvedAt != null && now.approvedAt <= prev.approvedAt) return null;
-  if (prev.approvedAt == null)
-    return `The brief for ${now.branch} is approved. Start on chunk 1${firstChunk ? ` (${firstChunk})` : ''} and work through the chunks, finishing each one as the brief's procedure says.`;
-  return `The change to the brief for ${now.branch} is approved. Carry on with the plan as it stands now.`;
-}
 
 // Type /start only into a session that has not started talking, and only when the person has a /start of their own.
 export function startWanted({ envStarted, startRan, messages, hasStart }) {
@@ -113,10 +107,14 @@ export function step(ctx, io) {
   const branch = cwd ? io.branch(cwd) : null;
   if (branch && !NO_BRIEF_BRANCHES.includes(branch)) {
     const seen = { branch, approvedAt: io.approval(cwd, branch)?.approvedAt ?? null };
-    const first = !next.approval || next.approval.branch !== seen.branch;
-    const text = first ? null : goAhead(next.approval, seen, io.firstChunk(cwd, branch));
-    if (text) { if (say(text)) next.approval = seen; }
-    else next.approval = seen;
+    // The desk or the hook already typed this approval. A poll must not type it again.
+    if (alreadyTold(next, seen)) next.approval = seen;
+    else {
+      const first = !next.approval || next.approval.branch !== seen.branch;
+      const text = first ? null : goAhead(next.approval, seen, io.firstChunk(cwd, branch));
+      if (text) { if (say(text)) next.approval = seen; }
+      else next.approval = seen;
+    }
   }
 
   if (next.branch && branch && next.branch !== branch && !NO_BRIEF_BRANCHES.includes(next.branch)) {
@@ -146,6 +144,10 @@ function loop(pid, sessionId) {
   const activityFile = join(RAIL, 'activity', `${sessionId}.json`);
   const tick = () => {
     if (!alive(pid)) process.exit(0);
+    withFileLock(watchFile, () => poll());
+    setTimeout(tick, 2_000);
+  };
+  const poll = () => {
     const cwd = cwdOf(pid, sessionId);
     const watch = readJson(watchFile) || {};
     const activity = readJson(activityFile);
@@ -182,7 +184,6 @@ function loop(pid, sessionId) {
       writeJson(activityFile, markCompacted(activity?.claude ? activity : { claude: { state: 'waiting', since: Date.now() }, running: [], recent: [] }, after, Date.now()));
     } else delete result.watch.compactedAfter;
     writeJson(watchFile, result.watch);
-    setTimeout(tick, 2_000);
   };
   tick();
 }

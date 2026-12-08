@@ -7,7 +7,7 @@ import test from 'node:test';
 import { callFinished, callStarted, fresh, heard, noteReply, replied, trackTasks, turnEnded, turnStarted } from '../bin/activity.mjs';
 import { attentionFor } from '../bin/mascot.mjs';
 import { approvalRecord, briefFile, checkoutName, inWorkTree, isGitLock, mainCheckout, mainCheckoutNote, parseBrief } from '../bin/brief.mjs';
-import { acceptReviewReport, armReview, armTurn, chatApproval, editReason, ensureWatch, handle, layoutNotice, panelMessage, procedure, readBrief, reviewNote, schedulePublish, shellEdit, slashCommand, takeProcedure } from '../bin/grok-hook.mjs';
+import { acceptReviewReport, armReview, armTurn, chatApproval, editReason, ensureWatch, handle, layoutNotice, panelMessage, procedure, readBrief, reviewNote, schedulePublish, shellEdit, slashCommand, takeProcedure, tellGrok } from '../bin/grok-hook.mjs';
 import { briefInstructions, deskOutsideNote, outsideRepoNote } from '../bin/brief-instructions.mjs';
 import { C, fg, paneBgOff, paneBgOn, usePalette } from '../bin/term.mjs';
 import { connectorsFrom, contextFrom, eventsFromText, rowFromActive, usageFromBilling } from '../bin/sources.mjs';
@@ -441,15 +441,17 @@ test('approved on a complete brief writes the approval file', () => {
     const path = briefFile(common, 'feature/x', 'md');
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, BRIEF);
-    const reply = handle({ hook_event_name: 'UserPromptSubmit', session_id: id, cwd, prompt: 'approved!' }, agent);
+    const reply = handle({ hook_event_name: 'UserPromptSubmit', session_id: id, cwd, prompt: 'approved!' }, agent, { typeGoAhead: () => false });
     assert.equal(reply.decision, 'block');
     assert.match(reply.reason, /Brief approved/);
     const saved = JSON.parse(readFileSync(briefFile(common, 'feature/x', 'approved.json'), 'utf8'));
     assert.equal(typeof saved.approvedAt, 'number');
     const again = handle({ hook_event_name: 'UserPromptSubmit', session_id: `${id}-2`, cwd, prompt: 'approved' }, agent);
     assert.match(again.reason, /already approved/);
+    assert.match(reply.reason, /when the session is idle/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+    rmSync(join(homedir(), '.claude', 'session-rail', 'state', `${id}.watch.json`), { force: true });
     if (prev === undefined) delete process.env.SESSION_RAIL_HEADLESS;
     else process.env.SESSION_RAIL_HEADLESS = prev;
   }
@@ -667,5 +669,55 @@ test('the first allowed tool carries the review token, and Stop saves that repor
     else process.env.SESSION_RAIL_HEADLESS = prevHeadless;
     if (prevPublish === undefined) delete process.env.SESSION_RAIL_PUBLISH;
     else process.env.SESSION_RAIL_PUBLISH = prevPublish;
+  }
+});
+
+test('Approve types the go-ahead once, and a failed type leaves it for the watcher', () => {
+  const id = `tell-${process.pid}-${Date.now()}`;
+  const file = join(homedir(), '.claude', 'session-rail', 'state', `${id}.watch.json`);
+  const lines = [];
+  const info = { branch: 'feature/x', approvedAt: 10, changed: false, firstChunk: 'ships' };
+  try {
+    assert.equal(tellGrok(id, '/dev/ttys000', info, (tty, text) => {
+      const mid = JSON.parse(readFileSync(file, 'utf8'));
+      assert.equal(mid.told.approvedAt, 10);
+      assert.equal(tty, '/dev/ttys000');
+      lines.push(text);
+      return true;
+    }), true);
+    assert.match(lines[0], /chunk 1 \(ships\)/);
+    assert.equal(tellGrok(id, '/dev/ttys000', info, () => { lines.push('again'); return true; }), true);
+    assert.equal(lines.length, 1);
+    assert.equal(existsSync(`${file}.lock`), false);
+    const watch = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(watch.told.approvedAt, 10);
+    const waiting = { claude: { state: 'waiting', since: Date.now() - 2_000 } };
+    const typed = [];
+    const skipped = step({
+      pid: 1, sessionId: id, activity: waiting, cwd: '/repo', tty: '/dev/ttys000', envStarted: true, watch,
+    }, {
+      type: (tty, text) => { typed.push(text); return true; },
+      summary: () => ({ num_chat_messages: 4 }), hasStart: () => false, hookStartRan: true,
+      branch: () => 'feature/x', approval: () => ({ approvedAt: 10 }), firstChunk: () => 'ships',
+      brief: () => null, merged: () => false, autoCompact: () => true,
+    });
+    assert.equal(skipped.typed, null);
+    assert.deepEqual(typed, []);
+
+    assert.equal(tellGrok(id, '/dev/ttys000', { ...info, approvedAt: 11, changed: true }, () => false), false);
+    const released = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(released.told, undefined);
+    assert.equal(released.approval.approvedAt, 10);
+    const retry = step({
+      pid: 1, sessionId: id, activity: waiting, cwd: '/repo', tty: '/dev/ttys000', envStarted: true, watch: released,
+    }, {
+      type: () => true,
+      summary: () => ({ num_chat_messages: 4 }), hasStart: () => false, hookStartRan: true,
+      branch: () => 'feature/x', approval: () => ({ approvedAt: 11 }), firstChunk: () => 'ships',
+      brief: () => null, merged: () => false, autoCompact: () => true,
+    });
+    assert.match(retry.typed, /Carry on/);
+  } finally {
+    rmSync(file, { force: true });
   }
 });

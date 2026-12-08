@@ -6,17 +6,19 @@
 // It keeps the Now feed, attaches the brief instructions on the first tool call of each turn, refuses
 // code edits and a shell command that writes a file until the brief is approved, refuses `gh pr merge`
 // until the reviews are in, and records a /review report when its final message carries that run's token.
-// A message that is exactly `approved` or `approved!`, and `/approve-brief`, approve the brief. Session
-// start opens the rail and the desk and starts bin/grok-watch.mjs, which types /start, the go-ahead, and
-// /compact. The hook itself does not type into the session. `/rail` and `/desk` toggle those panes.
+// A message that is exactly `approved` or `approved!`, and `/approve-brief`, approve the brief and type
+// the go-ahead into the pane. Session start opens the rail and the desk and starts bin/grok-watch.mjs,
+// which types /start and /compact, and types the go-ahead only when that send did not land.
+// `/rail` and `/desk` toggle those panes.
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as act from './activity.mjs';
 import { humanAsk, keep } from './sessionstory.mjs';
 import { briefInstructions, outsideRepoNote } from './brief-instructions.mjs';
+import { alreadyTold, deliverGoAhead } from './goahead.mjs';
 import { approvalRecord, briefFile, briefStatus, briefWriteOnMain, checkoutName, inWorkTree, isGitLock, mainCheckout, mainCheckoutNote, NO_BRIEF_BRANCHES, parseBrief, trackerWrite } from './brief.mjs';
 import { codeRun, gateReason as reviewWait, keptRuns, mergesPr, reportFromText, reviewsFile } from './cadence.mjs';
 import { resolveWritePath, shellWrites } from './shellwrite.mjs';
@@ -37,6 +39,30 @@ const writeJson = (p, v) => {
   writeFileSync(tmp, JSON.stringify(v));
   renameSync(tmp, p);
 };
+
+// One writer at a time. The click and the poller both send the go-ahead, and the Apple Event is slow,
+// so the second waits until the first has either kept the mark or cleared it. A lock older than 30s is
+// a dead holder. Past 20s the work runs anyway, so a stuck lock cannot swallow the click.
+export function withFileLock(file, fn) {
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + 20_000;
+  let held = false;
+  while (!held) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      held = true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') break;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 30_000) { try { unlinkSync(lock); } catch { /* gone */ } continue; }
+      } catch { /* the holder released it between the two calls */ }
+      if (Date.now() > deadline) break;
+      try { execFileSync('sleep', ['0.05']); } catch { /* still try the work */ }
+    }
+  }
+  try { return fn(); }
+  finally { if (held) { try { unlinkSync(lock); } catch { /* already gone */ } } }
+}
 const git = (cwd, args) => {
   try { return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim(); } catch { return null; }
 };
@@ -272,16 +298,46 @@ export function acceptReviewReport(state, text) {
   return report;
 }
 
-function approve(cwd) {
+function typeGoAhead(tty, text) {
+  try {
+    const out = execFileSync(process.execPath, [join(ROOT, 'bin', 'pane.mjs'), 'type', tty, text], { encoding: 'utf8', timeout: 10_000 });
+    return JSON.parse(out).state === 'typed';
+  } catch { return false; }
+}
+
+// Type the go-ahead into this Grok pane and mark the watch record so the poller does not type it too.
+// `typeFn(tty, text)` stands in for pane.mjs in tests. A failed type leaves the mark clear.
+// The mark is written before the type, and the file stays locked until the type returns.
+export function tellGrok(sessionId, tty, info, typeFn = typeGoAhead) {
+  if (!/^[A-Za-z0-9._-]{1,200}$/.test(String(sessionId || '')) || !tty || !info?.branch || !Number.isFinite(info.approvedAt)) return false;
+  const file = join(RAIL, 'state', `${sessionId}.watch.json`);
+  return withFileLock(file, () => {
+    const watch = readJson(file) || {};
+    const seen = { branch: info.branch, approvedAt: info.approvedAt };
+    if (alreadyTold(watch, seen)) return true;
+    writeJson(file, { ...watch, approval: seen, told: seen });
+    const result = deliverGoAhead({ watch, ...info, type: (text) => typeFn(tty, text) });
+    writeJson(file, result.watch);
+    return result.typed;
+  });
+}
+
+function approve(cwd, tell) {
   const b = readBrief(cwd);
   if (!b) return 'This branch has no session brief (main, master and a detached HEAD go without one).';
   if (b.text === null) return `No brief for ${b.branch} yet. Grok writes it at ${b.path} before editing code.`;
   const brief = parseBrief(b.text);
   if (brief.missing.length) return `Can't approve yet: the brief is missing ${brief.missing.join(', ')}.\n${b.path}`;
   if (briefStatus(brief, b.approval) === 'approved') return `The brief for ${b.branch} is already approved.`;
+  const changed = briefStatus(brief, b.approval) === 'changed';
   mkdirSync(dirname(b.approvedPath), { recursive: true });
-  writeFileSync(b.approvedPath, approvalRecord(brief, Date.now()));
-  return `Brief approved. Grok can edit code on ${b.branch} and will be told to go ahead in a moment.`;
+  const record = approvalRecord(brief, Date.now());
+  writeFileSync(b.approvedPath, record);
+  const typed = tell ? tell({ branch: b.branch, approvedAt: JSON.parse(record).approvedAt, changed, firstChunk: brief.chunks[0]?.name }) : false;
+  const next = changed ? 'carry on' : 'start';
+  return typed
+    ? `Brief approved. Grok can edit code on ${b.branch} and was told to ${next}.`
+    : `Brief approved. Grok can edit code on ${b.branch} and will be told to go ahead when the session is idle.`;
 }
 
 function writeProcedure(b) {
@@ -411,7 +467,7 @@ export function handle(event, agent, io) {
     const cmd = slashCommand(saidPrompt);
     if (cmd === 'approve-brief' || chatApproval(saidPrompt)) {
       save();
-      return { decision: 'block', reason: approve(cwd) };
+      return { decision: 'block', reason: approve(cwd, (info) => tellGrok(id, agent.tty, info, io?.typeGoAhead)) };
     }
     if (cmd === 'rail' || cmd === 'desk') {
       const state = io?.toggle ? io.toggle(cmd, id) : runPane('toggle', cmd, id);
