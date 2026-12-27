@@ -1,0 +1,8 @@
+{
+  "name": "workbench-grok",
+  "owner": { "name": "Milan Somasundaram" },
+  "plugins": [
+    { "name": "session-rail", "source": "./" }
+  ],
+  "description": "Workbench for Grok: the rail and the desk beside Grok in iTerm2."
+}
