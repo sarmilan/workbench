@@ -1,0 +1,13 @@
+{
+  "name": "workbench-claude",
+  "owner": {
+    "name": "Milan Somasundaram"
+  },
+  "plugins": [
+    {
+      "name": "session-rail",
+      "source": "./"
+    }
+  ],
+  "description": "Workbench for Claude Code: the rail and the desk beside Claude in iTerm2."
+}
